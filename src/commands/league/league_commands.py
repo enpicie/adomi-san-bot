@@ -165,14 +165,16 @@ def view_league(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessa
 
 def setup_league(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
     """Dispatches a job to initialize the Participants sheet in the league's Google Sheet."""
-    deferred_dispatch.dispatch("league-setup", event, aws_services)
-    return ResponseMessage(content="⏳ Setting up the Participants sheet...")
+    return deferred_dispatch.dispatch_with_loading_message(
+        "league-setup", "Setting up the Participants sheet...", event, aws_services
+    )
 
 
 def join_league(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
     """Dispatches a job to add the calling user to the league's participant sheet."""
-    deferred_dispatch.dispatch("league-join", event, aws_services)
-    return ResponseMessage(content="⏳ Adding you to the league...")
+    return deferred_dispatch.dispatch_with_loading_message(
+        "league-join", "Adding you to the league...", event, aws_services
+    )
 
 
 def toggle_join_league(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
@@ -208,8 +210,9 @@ def toggle_join_league(event: DiscordEvent, aws_services: AWSServices) -> Respon
 
 def sync_active_participants(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
     """Dispatches a job to sync active participants (and their role) from the league's sheet."""
-    deferred_dispatch.dispatch("league-sync-participants", event, aws_services)
-    return ResponseMessage(content="⏳ Syncing participants from the sheet... This may take a few minutes.")
+    return deferred_dispatch.dispatch_with_loading_message(
+        "league-sync-participants", "Syncing participants from the sheet... This may take a few minutes.", event, aws_services
+    )
 
 
 def report_score(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
@@ -224,8 +227,9 @@ def report_score(event: DiscordEvent, aws_services: AWSServices) -> ResponseMess
     if not league_data.report_enabled:
         return ResponseMessage(content="❌ Score reporting is currently closed for this league.")
 
-    deferred_dispatch.dispatch("league-report-score", event, aws_services)
-    return ResponseMessage(content="⏳ Reporting score...")
+    return deferred_dispatch.dispatch_with_loading_message(
+        "league-report-score", "Reporting score...", event, aws_services
+    )
 
 
 def toggle_report_score(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
@@ -285,5 +289,6 @@ def deactivate_league_participant(event: DiscordEvent, aws_services: AWSServices
         error_message = permissions_helper.verify_has_organizer_role(event, aws_services)
         if error_message:
             return ResponseMessage(content="🙅‍♀️ Only organizers can deactivate other players. To deactivate yourself, call `/league-deactivate` without the `player` parameter.")
-    deferred_dispatch.dispatch("league-deactivate", event, aws_services)
-    return ResponseMessage(content="⏳ Updating your participant status...")
+    return deferred_dispatch.dispatch_with_loading_message(
+        "league-deactivate", "Updating your participant status...", event, aws_services
+    )

@@ -7,7 +7,9 @@ _EVENT_SK_PREFIX = "EVENT#"
 _PLAN_SK_PREFIX = "SCHEDULE_PLAN#"
 
 SERVER_CONFIG_MISSING = "🙀 This server is not set up! Run `/setup-server` first to get started."
-LEAGUE_MISSING = "🙀 No league found! Use `/league-list` to see existing leagues."
+# MIRROR: src/utils/adomin_messages.py SERVER_EVENT_DATA_MISSING
+EVENT_MISSING = "🙀 I couldn't find that event! Pick one from the list that pops up as you type the event name."
+LEAGUE_MISSING ="🙀 No league found! Use `/league-list` to see existing leagues."
 REQUIRE_ORGANIZER_ROLE = "🙅‍♀️ Sorry! Only users with this server's organizer role are authorized to request this action."
 
 
@@ -54,6 +56,22 @@ def league_key(server_id: str, league_id: str) -> dict:
 def event_key(server_id: str, event_id: str) -> dict:
     """Build the DynamoDB primary key dict for an EVENT record."""
     return {"PK": f"{_SERVER_PK_PREFIX}{server_id}", "SK": f"{_EVENT_SK_PREFIX}{event_id}"}
+
+
+def get_event(server_id: str, event_ref: str, table) -> dict | None:
+    """Get one EVENT record by ID, or by display name when the input is not an ID.
+
+    MIRROR: src/database/dynamodb_utils.py _resolve_event_id — Discord may send an
+    autocomplete field's display name instead of the event ID.
+    """
+    if not event_ref:
+        return None
+    if not event_ref.isdigit():
+        for item in get_full_events_for_server(server_id, table):
+            if item.get("event_name") == event_ref:
+                return item
+    response = table.get_item(Key=event_key(server_id, event_ref))
+    return response.get("Item")
 
 
 def get_full_events_for_server(server_id: str, table) -> list:

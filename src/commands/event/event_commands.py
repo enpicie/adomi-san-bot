@@ -384,8 +384,9 @@ def create_event_startgg(event: DiscordEvent, aws_services: AWSServices) -> Resp
 
     # Everything past this point queries start.gg (up to 20 pages at a 10s timeout
     # each) before it creates anything, which cannot fit in Discord's 3s deadline.
-    deferred_dispatch.dispatch("event-create-startgg", event, aws_services)
-    return ResponseMessage(content="⏳ Creating the event and importing participants from start.gg...")
+    return deferred_dispatch.dispatch_with_loading_message(
+        "event-create-startgg", "Creating the event and importing participants from start.gg...", event, aws_services
+    )
 
 
 def update_event_startgg(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
@@ -502,6 +503,29 @@ def event_refresh_startgg(event: DiscordEvent, aws_services: AWSServices) -> Res
     return ResponseMessage(content=summary)
 
 
+def sync_registrants_from_startgg(server_id, event_id, event_data_result, aws_services):
+    """Replace an event's registrant list with the current start.gg entrants and return the queried StartggEvent.
+
+    Only the registrant list is touched. Always writes the list, even when it is empty.
+    The caller must ensure the event has a start.gg link before calling.
+
+    MIRROR: jobs/deferred_worker/event_commands.py sync_registrants_from_startgg
+    """
+    startgg_event = startgg_api.query_startgg_event(event_data_result.startgg_url)
+
+    all_participants_data = {p.user_id: p.to_dict() for p in startgg_event.participants}
+    for p in startgg_event.no_discord_participants:
+        all_participants_data[p.display_name] = p.to_dict()
+
+    aws_services.dynamodb_table.update_item(
+        Key={"PK": db_helper.build_server_pk(server_id), "SK": EventData.Keys.SK_EVENT_PREFIX + (event_data_result.event_id or event_id)},
+        UpdateExpression=f"SET {EventData.Keys.REGISTERED} = :startgg_registered",
+        ExpressionAttributeValues={":startgg_registered": all_participants_data}
+    )
+    print(f"[event] Synced {len(all_participants_data)} registrant(s) from start.gg event_id={event_data_result.event_id or event_id} server={server_id}")
+    return startgg_event
+
+
 def refresh_event_from_startgg(server_id, event_id, event_data_result, aws_services) -> str:
     """Sync an event's registrant list (and start time) from start.gg and persist the changes.
 
@@ -509,7 +533,7 @@ def refresh_event_from_startgg(server_id, event_id, event_data_result, aws_servi
     changed. Returns a human-readable summary of what changed. The caller must ensure the event
     has a start.gg link before calling.
     """
-    startgg_event = startgg_api.query_startgg_event(event_data_result.startgg_url)
+    startgg_event = sync_registrants_from_startgg(server_id, event_id, event_data_result, aws_services)
     total_count = len(startgg_event.participants) + len(startgg_event.no_discord_participants)
     no_discord_names = [p.display_name for p in startgg_event.no_discord_participants]
 
@@ -547,16 +571,6 @@ def refresh_event_from_startgg(server_id, event_id, event_data_result, aws_servi
                 else:
                     changes.append(f"⚠️ Start time in start.gg ({_to_discord_ts(startgg_event.start_time_utc)}) differs but could not be updated — event is already active on Discord")
 
-    # Always write the current registrants list (even if empty)
-    all_participants_data = {p.user_id: p.to_dict() for p in startgg_event.participants}
-    for p in startgg_event.no_discord_participants:
-        all_participants_data[p.display_name] = p.to_dict()
-
-    aws_services.dynamodb_table.update_item(
-        Key={"PK": db_helper.build_server_pk(server_id), "SK": EventData.Keys.SK_EVENT_PREFIX + (event_data_result.event_id or event_id)},
-        UpdateExpression=f"SET {EventData.Keys.REGISTERED} = :startgg_registered",
-        ExpressionAttributeValues={":startgg_registered": all_participants_data}
-    )
     changes.append(f"👥 Registered list updated with {total_count} participant(s)")
 
     no_discord_report = _build_no_discord_report(no_discord_names)

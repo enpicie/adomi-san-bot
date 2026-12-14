@@ -6,6 +6,7 @@ import worker_aws_client as aws_client
 import discord_followup
 import event_commands
 import league_commands
+import worker_startgg_report
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -22,6 +23,7 @@ _COMMAND_HANDLERS = {
     "league-deactivate":        league_commands.handle_league_deactivate,
     "league-report-score":      league_commands.handle_league_report_score,
     "event-create-startgg":     event_commands.handle_event_create_startgg,
+    "startgg-report-score":     worker_startgg_report.handle_startgg_report_score,
 }
 
 
@@ -38,7 +40,7 @@ def _process_record(payload: dict) -> None:
     handler_fn = _COMMAND_HANDLERS.get(command_name)
     if handler_fn is None:
         logger.warning(f"[deferred_worker] unknown command={command_name!r}")
-        discord_followup.send_followup(application_id, interaction_token, f"❌ Unknown deferred command: `{command_name}`")
+        discord_followup.finish_interaction(application_id, interaction_token, f"❌ Unknown deferred command: `{command_name}`")
         return
 
     try:
@@ -47,15 +49,13 @@ def _process_record(payload: dict) -> None:
         logger.exception(f"[deferred_worker] unhandled error in {command_name!r}: {type(e).__name__}: {e}")
         content = _GENERAL_ERROR
 
-    if isinstance(content, dict):
-        discord_followup.send_followup(application_id, interaction_token, **content)
-    else:
-        discord_followup.send_followup(application_id, interaction_token, content)
+    discord_followup.finish_interaction(application_id, interaction_token, content)
 
 
 def handler(event, context):
     """SQS-triggered Lambda: dispatches queued slash-command payloads to their
-    handlers and posts the result as a Discord interaction followup."""
+    handlers, posts the result as a Discord interaction followup and clears the
+    command's loading reply."""
     for record in event["Records"]:
         payload = json.loads(record["body"])
         _process_record(payload)

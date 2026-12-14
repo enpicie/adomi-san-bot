@@ -165,11 +165,16 @@ class TestCreateEventStartggDefers(unittest.TestCase):
 
         result = event_commands.create_event_startgg(event, aws)
 
-        mock_dispatch.dispatch.assert_called_once_with("event-create-startgg", event, aws)
+        mock_dispatch.dispatch_with_loading_message.assert_called_once()
+        command_name, loading_text, dispatched_event, dispatched_aws = (
+            mock_dispatch.dispatch_with_loading_message.call_args.args
+        )
+        self.assertEqual((command_name, dispatched_event, dispatched_aws), ("event-create-startgg", event, aws))
+        self.assertIn("start.gg", loading_text)
         # Nothing is created inline any more — that is the worker's job.
         mock_event_helper.create_event_record.assert_not_called()
         aws.dynamodb_table.update_item.assert_not_called()
-        self.assertIn("start.gg", result.content)
+        self.assertIs(result, mock_dispatch.dispatch_with_loading_message.return_value)
 
     @patch("commands.event.event_commands.timezone_helper")
     @patch("commands.event.event_commands.deferred_dispatch")

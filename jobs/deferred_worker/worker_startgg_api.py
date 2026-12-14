@@ -8,6 +8,10 @@
 # Deliberate divergence: an unknown slug (start.gg returns event: null) parses
 # here as an empty event, so the caller reports "Could not retrieve the start
 # time"; src's StartggEvent.from_dict raises AttributeError on None instead.
+#
+# Not mirrored: the set lookup and set report calls (find_set_between_players,
+# report_set and their queries) live only here — score reporting runs entirely
+# in this worker.
 import logging
 import re
 from datetime import datetime, timezone as dt_timezone
@@ -34,6 +38,55 @@ STARTGG_UNAVAILABLE_MESSAGE = "😔 I couldn't get a response from start.gg. Ple
 
 class StartggUnavailableError(Exception):
     """start.gg could not be reached or answered with an HTTP error. The message is shown to the user as-is."""
+
+
+class StartggAuthError(Exception):
+    """start.gg rejected a request because the server's OAuth token is invalid or expired."""
+
+
+class StartggPermissionError(Exception):
+    """start.gg rejected a set report because the connected account lacks permission on the tournament."""
+
+
+class StartggReportError(Exception):
+    """start.gg answered a set report with an error. The message is shown to the user as-is."""
+
+
+_SET_STATE_COMPLETED = 3
+
+FIND_SET_QUERY = """
+    query FindSetBetweenEntrants($eventSlug: String, $entrantIds: [ID]) {
+        event(slug: $eventSlug) {
+            sets(
+                page: 1
+                perPage: 50
+                filters: {
+                    entrantIds: $entrantIds
+                }
+            ) {
+                nodes {
+                    id
+                    state
+                    createdAt
+                    slots {
+                        entrant {
+                            id
+                        }
+                    }
+                }
+            }
+        }
+    }
+"""
+
+REPORT_SET_MUTATION = """
+    mutation ReportBracketSet($setId: ID!, $winnerId: ID!, $isDQ: Boolean, $gameData: [BracketSetGameDataInput]) {
+        reportBracketSet(setId: $setId, winnerId: $winnerId, isDQ: $isDQ, gameData: $gameData) {
+            id
+            state
+        }
+    }
+"""
 
 EVENT_PARTICIPANTS_QUERY = """
     query EventEntrants($slug: String, $page: Int!) {
@@ -223,3 +276,82 @@ def query_startgg_event(tourney_url: str) -> dict:
         "participants": registered,
         "no_discord_participants": no_discord,
     }
+
+
+def _post_graphql_or_unavailable(variables: dict, query: str, headers: dict, action: str) -> requests.Response:
+    """POST a GraphQL request, turning a network failure into StartggUnavailableError."""
+    try:
+        return _post_graphql(variables, query, headers)
+    except requests.RequestException as e:
+        logger.error(f"[startgg] Request failed {action}: {type(e).__name__}")
+        raise StartggUnavailableError(STARTGG_UNAVAILABLE_MESSAGE) from e
+
+
+def find_set_between_players(event_slug: str, entrant_ids: list[str]) -> tuple[str, bool] | None:
+    """Find the most recently created set on start.gg that contains all the given entrants.
+
+    :return: (set_id, is_completed), or None if no such set exists. is_completed is
+             True when the set's score has already been reported.
+    """
+    headers = {"Authorization": f"Bearer {_get_startgg_api_token()}"}
+    variables = {"eventSlug": event_slug, "entrantIds": entrant_ids}
+
+    response = _post_graphql_or_unavailable(variables, FIND_SET_QUERY, headers, "querying sets")
+    if not response.ok:
+        logger.error(f"[startgg] Error querying sets: status {response.status_code}")
+        raise StartggUnavailableError(STARTGG_UNAVAILABLE_MESSAGE)
+
+    data = response.json()
+    if "errors" in data:
+        logger.error(f"[startgg] GraphQL errors for slug {event_slug!r}: {data['errors']}")
+
+    event = (data.get("data") or {}).get("event") or {}
+    set_nodes = (event.get("sets") or {}).get("nodes") or []
+
+    wanted = set(entrant_ids)
+    matching_sets = []
+    for set_node in set_nodes:
+        slot_entrant_ids = {
+            str(slot["entrant"]["id"])
+            for slot in set_node.get("slots") or []
+            if slot.get("entrant")
+        }
+        if wanted.issubset(slot_entrant_ids):
+            matching_sets.append(set_node)
+
+    if not matching_sets:
+        return None
+
+    latest = max(matching_sets, key=lambda s: s.get("createdAt") or 0)
+    return str(latest["id"]), latest.get("state") == _SET_STATE_COMPLETED
+
+
+def report_set(set_id: str, winner_entrant_id: str, game_data: list[dict], oauth_token: str, is_dq: bool = False) -> None:
+    """Report a set result on start.gg using the server's OAuth token.
+
+    :param game_data: list of {"winnerId": entrant_id, "gameNum": int}
+    :raises StartggAuthError: the token is invalid or expired.
+    :raises StartggPermissionError: the connected account may not report for this tournament.
+    :raises StartggReportError: start.gg rejected the report for another reason.
+    :raises StartggUnavailableError: start.gg could not be reached.
+    """
+    headers = {"Authorization": f"Bearer {oauth_token}"}
+    variables = {"setId": set_id, "winnerId": winner_entrant_id, "isDQ": is_dq, "gameData": game_data}
+
+    response = _post_graphql_or_unavailable(variables, REPORT_SET_MUTATION, headers, "reporting set")
+
+    if response.status_code == 401:
+        raise StartggAuthError("start.gg OAuth token is invalid or expired.")
+    if not response.ok:
+        logger.error(f"[startgg] Error reporting set: status {response.status_code}")
+        raise StartggUnavailableError(STARTGG_UNAVAILABLE_MESSAGE)
+
+    data = response.json()
+    if "errors" in data:
+        logger.error(f"[startgg] GraphQL errors reporting set {set_id!r}: {data['errors']}")
+        if any("permission" in (e.get("message") or "").lower() for e in data["errors"]):
+            raise StartggPermissionError()
+        raise StartggReportError(
+            "start.gg returned an error while reporting the set. "
+            "Please check that the set is still open or contact an organizer."
+        )
