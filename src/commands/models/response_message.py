@@ -26,6 +26,11 @@ class ResponseMessage:
         self.flags |= message_flags.SUPPRESS_EMBEDS
         return self
 
+    def with_ephemeral(self) -> "ResponseMessage":
+        """Makes the reply visible only to the user who ran the command."""
+        self.flags |= message_flags.EPHEMERAL
+        return self
+
     def to_dict(self) -> dict:
         data = {
             "content": self.content,

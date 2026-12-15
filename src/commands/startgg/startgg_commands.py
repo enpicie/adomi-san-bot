@@ -1,4 +1,3 @@
-import re
 import secrets
 import time
 
@@ -7,61 +6,16 @@ from aws_services import AWSServices
 from commands.models.discord_event import DiscordEvent
 from commands.models.response_message import ResponseMessage
 import commands.event.startgg.startgg_api as startgg_api
-from commands.event.startgg.startgg_api import StartggAuthError, StartggPermissionError
 import database.dynamodb_utils as db_helper
 from database.models.oauth_state import OAuthState
+import utils.deferred_dispatch as deferred_dispatch
 import utils.message_helper as message_helper
 import utils.permissions_helper as permissions_helper
-
-_SCORE_PATTERN = re.compile(r"^(\d+)-(\d+)$")
 
 _STARTGG_OAUTH_BASE_URL = "https://start.gg/oauth/authorize"
 
 # Keeps the /startgg-notify-unlinked reply under Discord's 2000-character message limit.
 UNLINKED_NAMES_CHAR_BUDGET = 1500
-
-_AUTH_REQUIRED_MSG = (
-    "A start.gg organizer account must be linked to this server before scores can be reported. "
-    "Contact an organizer to authenticate via `/startgg-connect`."
-)
-_AUTH_EXPIRED_MSG = (
-    "The start.gg authentication for this server has expired or is no longer valid. "
-    "Contact an organizer to re-authenticate via `/startgg-connect`."
-)
-
-
-def _parse_score(score_str: str) -> tuple[int, int] | None:
-    """Parses a '<winner>-<loser>' score string into (winner_games, loser_games), or None if invalid."""
-    score_match = _SCORE_PATTERN.match(score_str.strip())
-    if not score_match:
-        return None
-    return int(score_match.group(1)), int(score_match.group(2))
-
-
-def build_set_game_data(winner_games: int, loser_games: int, winner_entrant_id, loser_entrant_id) -> list[dict]:
-    """Builds the per-game start.gg gameData list: the winner takes games 1..winner_games, the loser the rest."""
-    game_data = []
-    for game_num in range(1, winner_games + loser_games + 1):
-        game_winner_id = winner_entrant_id if game_num <= winner_games else loser_entrant_id
-        game_data.append({"winnerId": game_winner_id, "gameNum": game_num})
-    return game_data
-
-
-def _validate_reportable_player(player_info: dict | None, player_name: str) -> ResponseMessage | None:
-    """Returns an error ResponseMessage if the player is missing or has no start.gg entrant ID, else None."""
-    if not player_info:
-        return ResponseMessage(
-            content=f"**{player_name}** is not registered for this event. "
-                    "If they are registered on start.gg, they need to link their Discord account on their start.gg profile, "
-                    "then an organizer can refresh with `/event-refresh-startgg`."
-        )
-    if not player_info.get("external_id"):
-        return ResponseMessage(
-            content=f"**{player_name}** does not have a start.gg entrant ID. "
-                    "Their Discord account was not linked on start.gg when the event was last imported. "
-                    "Have them link their Discord on start.gg, then an organizer can refresh with `/event-refresh-startgg`."
-        )
-    return None
 
 
 def startgg_connect(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
@@ -106,7 +60,8 @@ def startgg_connect(event: DiscordEvent, aws_services: AWSServices) -> ResponseM
             f"*This link expires in 10 minutes. Once authorized, scores can be reported via `/startgg-report-score`.*"
             " Only one organizer needs to connect their start.gg account to enable reporting in this server."
         )
-    ).with_suppressed_embeds()
+    # Ephemeral: the link authorizes whoever clicks it, so only the organizer who asked may see it.
+    ).with_suppressed_embeds().with_ephemeral()
 
 
 def notify_unlinked(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
@@ -150,95 +105,10 @@ def notify_unlinked(event: DiscordEvent, aws_services: AWSServices) -> ResponseM
 
 
 def report_score(event: DiscordEvent, aws_services: AWSServices) -> ResponseMessage:
-    """Reports a set result (or DQ) between two registered players to start.gg."""
-    server_id = event.get_server_id()
-    event_id = event.get_command_input_value("event_name")
-    winner_id = event.get_command_input_value("winner")
-    loser_id = event.get_command_input_value("loser")
-    score_str: str = event.get_command_input_value("score")
+    """Dispatches a job to report a set result (or DQ) to start.gg.
 
-    is_dq = score_str.strip().lower() == "dq"
-    if is_dq:
-        winner_games = 0
-        loser_games = 0
-    else:
-        parsed_score = _parse_score(score_str)
-        if parsed_score is None:
-            return ResponseMessage(
-                content="Invalid score format. Use `<winner score>-<loser score>`, e.g. `2-1`, or `dq`."
-            )
-        winner_games, loser_games = parsed_score
-
-    server_config = db_helper.get_server_config_or_fail(server_id, aws_services.dynamodb_table)
-    if isinstance(server_config, ResponseMessage):
-        return server_config
-
-    if not server_config.startgg_oauth_token:
-        return ResponseMessage(content=_AUTH_REQUIRED_MSG)
-
-    event_data = db_helper.get_server_event_data_or_fail(server_id, event_id, aws_services.dynamodb_table)
-    if isinstance(event_data, ResponseMessage):
-        return event_data
-
-    if not event_data.startgg_url:
-        return ResponseMessage(content="This event is not linked to a start.gg event.")
-
-    registered = event_data.registered
-    winner_info = registered.get(winner_id)
-    loser_info = registered.get(loser_id)
-
-    winner_name = winner_info.get("display_name") if winner_info else message_helper.get_user_ping(winner_id)
-    loser_name = loser_info.get("display_name") if loser_info else message_helper.get_user_ping(loser_id)
-
-    winner_error = _validate_reportable_player(winner_info, winner_name)
-    if winner_error:
-        return winner_error
-
-    loser_error = _validate_reportable_player(loser_info, loser_name)
-    if loser_error:
-        return loser_error
-
-    winner_entrant_id = winner_info["external_id"]
-    loser_entrant_id = loser_info["external_id"]
-    event_slug = startgg_api.extract_startgg_slug(event_data.startgg_url)
-
-    result = startgg_api.find_set_between_players(
-        event_slug, [winner_entrant_id, loser_entrant_id]
+    All of the work, including input validation, runs in jobs/deferred_worker/worker_startgg_report.py.
+    """
+    return deferred_dispatch.dispatch_with_loading_message(
+        "startgg-report-score", "Reporting score...", event, aws_services
     )
-    if result is None:
-        return ResponseMessage(
-            content=f"Could not find an open set between **{winner_name}** and **{loser_name}** on start.gg. "
-                    "The set may not have been called yet, or these players are not matched in the current bracket."
-        )
-
-    set_id, entrant_ids, is_completed = result
-
-    if is_completed:
-        return ResponseMessage(
-            content=(
-                f"The set between **{winner_name}** and **{loser_name}** has already been reported on start.gg. "
-                "No changes were made. Contact your organizer if there is an issue with the recorded result."
-            )
-        )
-
-    game_data = [] if is_dq else build_set_game_data(winner_games, loser_games, winner_entrant_id, loser_entrant_id)
-
-    try:
-        startgg_api.report_set(set_id, entrant_ids[winner_entrant_id], game_data, server_config.startgg_oauth_token, is_dq=is_dq)
-    except StartggAuthError:
-        return ResponseMessage(content=_AUTH_EXPIRED_MSG)
-    except StartggPermissionError:
-        return ResponseMessage(
-            content=(
-                "❌ The connected start.gg account does not have permission to report scores for this tournament. "
-                "The account must be an organizer or TO for the event on start.gg. "
-                "Contact an organizer to re-authenticate via `/startgg-connect` using the correct account."
-            )
-        )
-    except ValueError as e:
-        return ResponseMessage(content=f"❌ {e}")
-
-    result_str = f"{message_helper.get_user_ping(loser_id)} DQ" if is_dq else score_str
-    return ResponseMessage(
-        content=f"Score reported on start.gg: {message_helper.get_user_ping(winner_id)} def. {message_helper.get_user_ping(loser_id)} ({result_str})"
-    ).with_silent_pings()

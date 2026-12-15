@@ -143,6 +143,35 @@ def _persist_event(server_id: str, event_id: str, table, *, name, location, star
     logger.info(f"[event] Created event_id={event_id} name={name!r} server={server_id}")
 
 
+def build_registered_map(startgg_event: dict) -> dict:
+    """Build the `registered` map DynamoDB stores from a queried start.gg event.
+
+    Linked entrants are keyed by Discord user ID; entrants with no Discord linked
+    are keyed by their start.gg name.
+    """
+    registered = {p["user_id"]: p for p in startgg_event["participants"]}
+    for p in startgg_event["no_discord_participants"]:
+        registered[p["display_name"]] = p
+    return registered
+
+
+def sync_registrants_from_startgg(server_id: str, event_id: str, startgg_url: str, table) -> dict:
+    """Replace an event's registrant list with the current start.gg entrants and return the new map.
+
+    Only the registrant list is touched. Raises StartggUnavailableError if start.gg cannot be reached.
+
+    MIRROR: src/commands/event/event_commands.py sync_registrants_from_startgg
+    """
+    registered = build_registered_map(startgg_api.query_startgg_event(startgg_url))
+    table.update_item(
+        Key=db_helper.event_key(server_id, event_id),
+        UpdateExpression="SET registered = :startgg_registered",
+        ExpressionAttributeValues={":startgg_registered": registered},
+    )
+    logger.info(f"[event] Synced {len(registered)} registrant(s) from start.gg event_id={event_id} server={server_id}")
+    return registered
+
+
 def handle_event_create_startgg(event_body: dict, aws_services) -> str:
     """Create an event from a start.gg link and import its registered participants.
 
@@ -231,9 +260,7 @@ def handle_event_create_startgg(event_body: dict, aws_services) -> str:
             logger.warning(f"[event] Discord rejected create server={server_id}: {e}")
             return str(e)
 
-        registered = {p["user_id"]: p for p in startgg_event["participants"]}
-        for p in startgg_event["no_discord_participants"]:
-            registered[p["display_name"]] = p
+        registered = build_registered_map(startgg_event)
 
         _persist_event(
             server_id, event_id, table,
